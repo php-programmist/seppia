@@ -1492,9 +1492,9 @@ void test_loop_host_ram_demotion_and_no_periodic_thrash() {
     SEPPIA_TEST_CHECK(restored_stats.reuse == ReuseMode::parked);
     SEPPIA_TEST_EQ(restored_stats.reused_tokens, 8992);
     SEPPIA_TEST_EQ(restore_calls, 1);
-    SEPPIA_TEST_EQ(park_calls, 2);
+    SEPPIA_TEST_EQ(park_calls, 3);
 
-    SEPPIA_TEST_CHECK(loop.force_park_to_disk() >= 1);
+    SEPPIA_TEST_CHECK(loop.force_park_to_disk() == 0);
     SEPPIA_TEST_EQ(park_calls, 3);
 
     std::vector<int32_t> prompt_d(512);
@@ -1506,6 +1506,182 @@ void test_loop_host_ram_demotion_and_no_periodic_thrash() {
     for (int i = 0; i < 256; ++i) warm_toks[static_cast<std::size_t>(i)] = 50000 + i;
     SEPPIA_TEST_CHECK(loop.warm_prefix(warm_toks).parked);
     SEPPIA_TEST_EQ(park_calls, 5);
+}
+
+void test_loop_idle_slot0_mismatch_parks_saved_checkpoint() {
+    const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                 .page_tokens = 16,
+                                 .min_prefix_align_tokens = 16,
+                                 .max_slots = 4,
+                                 .recommended_max_slots = 4,
+                                 .max_kv_pages = 1024,
+                                 .mapped_kv_pages = 1024,
+                                 .checkpoint_slots = 1};
+    FakeBatchRuntime runtime(spec, 16384);
+    runtime.init_batch_pool({4, 1024, 1024, 1, 0});
+    FakeHostRamStore store;
+    int park_calls = 0;
+    int restore_calls = 0;
+    std::size_t parked_entry_tokens = 0;
+    std::optional<models::SlotRef> parked_state_slot;
+
+    engine::LoopHostOps ops{};
+    ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
+                         std::optional<models::SlotRef> state_slot, uint64_t prot, uint64_t& out_id) {
+        ++park_calls;
+        parked_entry_tokens = entry.tokens.size();
+        parked_state_slot = state_slot;
+        std::vector<std::byte> blob(pids.size() * 16u, std::byte{0x3C});
+        const auto id = store.park_bytes(entry, blob, prot);
+        if (!id.has_value()) return false;
+        out_id = *id;
+        return true;
+    };
+    ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
+                            std::optional<models::SlotRef>) {
+        ++restore_calls;
+        std::vector<std::byte> blob(pids.size() * 16u);
+        return store.restore_bytes(id, blob);
+    };
+
+    const engine::LoopConfig cfg{.prefill_chunk_tokens = 2048, .min_park_tokens = 256};
+    engine::Loop loop(runtime, nullptr, &store, cfg, std::move(ops));
+    const auto sink = [](std::span<const int32_t>) { return true; };
+
+    std::vector<int32_t> conv_a(1024);
+    for (int i = 0; i < 1024; ++i) conv_a[static_cast<std::size_t>(i)] = 1000 + i;
+    std::vector<int32_t> out_a;
+    const GenerateStats stats_a = loop.generate(
+        Prompt{.ids = conv_a}, 101, Sampling{}, {},
+        [&](std::span<const int32_t> toks) {
+            out_a.insert(out_a.end(), toks.begin(), toks.end());
+            return true;
+        });
+    SEPPIA_TEST_EQ(stats_a.generated_tokens, 101);
+    SEPPIA_TEST_EQ(runtime.copy_slot_calls, 1);
+
+    std::vector<int32_t> conv_b = conv_a;
+    for (int i = 0; i < 32; ++i) conv_b.push_back(30000 + i);
+    const GenerateStats stats_b = loop.generate(Prompt{.ids = conv_b}, 4, Sampling{}, {}, sink);
+    SEPPIA_TEST_EQ(stats_b.reused_tokens, 1008);
+    SEPPIA_TEST_EQ(park_calls, 1);
+    SEPPIA_TEST_EQ(parked_entry_tokens, 1008u);
+    SEPPIA_TEST_CHECK(parked_state_slot.has_value());
+    SEPPIA_TEST_CHECK(parked_state_slot->kind == models::SlotKind::checkpoint);
+    SEPPIA_TEST_CHECK(parked_state_slot->id >= 0);
+    SEPPIA_TEST_CHECK(parked_state_slot->id < spec.checkpoint_slots);
+
+    std::vector<int32_t> conv_a2 = conv_a;
+    conv_a2.insert(conv_a2.end(), out_a.begin(), out_a.end() - 1);
+    conv_a2.push_back(40001);
+    conv_a2.push_back(40002);
+    const GenerateStats stats_a2 = loop.generate(Prompt{.ids = conv_a2}, 4, Sampling{}, {}, sink);
+    SEPPIA_TEST_EQ(stats_a2.reuse, ReuseMode::parked);
+    SEPPIA_TEST_EQ(stats_a2.reused_tokens, 1008);
+    SEPPIA_TEST_EQ(restore_calls, 1);
+    SEPPIA_TEST_EQ(park_calls, 2);
+}
+
+void test_loop_idle_slot0_equal_mismatch_parks_saved_checkpoint() {
+    const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                 .page_tokens = 16,
+                                 .min_prefix_align_tokens = 16,
+                                 .max_slots = 4,
+                                 .recommended_max_slots = 4,
+                                 .max_kv_pages = 1024,
+                                 .mapped_kv_pages = 1024,
+                                 .checkpoint_slots = 1};
+    FakeBatchRuntime runtime(spec, 16384);
+    runtime.init_batch_pool({4, 1024, 1024, 1, 0});
+    FakeHostRamStore store;
+    int park_calls = 0;
+    std::size_t parked_entry_tokens = 0;
+    std::optional<models::SlotRef> parked_state_slot;
+
+    engine::LoopHostOps ops{};
+    ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
+                         std::optional<models::SlotRef> state_slot, uint64_t prot, uint64_t& out_id) {
+        ++park_calls;
+        parked_entry_tokens = entry.tokens.size();
+        parked_state_slot = state_slot;
+        std::vector<std::byte> blob(pids.size() * 16u, std::byte{0x3C});
+        const auto id = store.park_bytes(entry, blob, prot);
+        if (!id.has_value()) return false;
+        out_id = *id;
+        return true;
+    };
+
+    const engine::LoopConfig cfg{.prefill_chunk_tokens = 2048, .min_park_tokens = 256};
+    engine::Loop loop(runtime, nullptr, &store, cfg, std::move(ops));
+    const auto sink = [](std::span<const int32_t>) { return true; };
+
+    std::vector<int32_t> conv_a(1024);
+    for (int i = 0; i < 1024; ++i) conv_a[static_cast<std::size_t>(i)] = 1000 + i;
+    std::vector<int32_t> out_a;
+    (void)loop.generate(
+        Prompt{.ids = conv_a}, 101, Sampling{}, {},
+        [&](std::span<const int32_t> toks) {
+            out_a.insert(out_a.end(), toks.begin(), toks.end());
+            return true;
+        });
+    SEPPIA_TEST_EQ(runtime.copy_slot_calls, 1);
+
+    std::vector<int32_t> conv_b2 = conv_a;
+    conv_b2.insert(conv_b2.end(), out_a.begin(), out_a.begin() + 98);
+    for (int i = 0; i < 32; ++i) conv_b2.push_back(30000 + i);
+    (void)loop.generate(Prompt{.ids = conv_b2}, 4, Sampling{}, {}, sink);
+    SEPPIA_TEST_EQ(park_calls, 1);
+    SEPPIA_TEST_EQ(parked_entry_tokens, 1008u);
+    SEPPIA_TEST_CHECK(parked_state_slot.has_value());
+    SEPPIA_TEST_CHECK(parked_state_slot->kind == models::SlotKind::checkpoint);
+}
+
+void test_loop_idle_slot0_park_refusal_records_note() {
+    const auto run_case = [](int checkpoint_slots) {
+        const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                     .page_tokens = 16,
+                                     .min_prefix_align_tokens = 16,
+                                     .max_slots = 4,
+                                     .recommended_max_slots = 4,
+                                     .max_kv_pages = 1024,
+                                     .mapped_kv_pages = 1024,
+                                     .checkpoint_slots = checkpoint_slots};
+        FakeBatchRuntime runtime(spec, 16384);
+        runtime.init_batch_pool({4, 1024, 1024, checkpoint_slots, 0});
+        FakeHostRamStore store;
+        int park_calls = 0;
+
+        engine::LoopHostOps ops{};
+        ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
+                             std::optional<models::SlotRef>, uint64_t prot, uint64_t& out_id) {
+            ++park_calls;
+            std::vector<std::byte> blob(pids.size() * 16u, std::byte{0x3C});
+            const auto id = store.park_bytes(entry, blob, prot);
+            if (!id.has_value()) return false;
+            out_id = *id;
+            return true;
+        };
+
+        const engine::LoopConfig cfg{.prefill_chunk_tokens = 2048, .min_park_tokens = 256};
+        engine::Loop loop(runtime, nullptr, &store, cfg, std::move(ops));
+        const auto sink = [](std::span<const int32_t>) { return true; };
+
+        std::vector<int32_t> conv_c(256);
+        for (int i = 0; i < 256; ++i) conv_c[static_cast<std::size_t>(i)] = 1000 + i;
+        (void)loop.generate(Prompt{.ids = conv_c}, 4, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(runtime.copy_slot_calls, checkpoint_slots == 0 ? 0 : 1);
+
+        perf::state().reset();
+        std::vector<int32_t> foreign(512);
+        for (int i = 0; i < 512; ++i) foreign[static_cast<std::size_t>(i)] = 30000 + i;
+        const GenerateStats stats_f = loop.generate(Prompt{.ids = foreign}, 4, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(park_calls, 0);
+        SEPPIA_TEST_EQ(test::perf_note_count("idle_slot0_park_refused"), std::size_t{1});
+        SEPPIA_TEST_EQ(stats_f.reuse, ReuseMode::none);
+        SEPPIA_TEST_EQ(stats_f.reused_tokens, 0);
+    };
+    run_case(1);
+    run_case(0);
 }
 
 class OverlapTestDrafter final : public draft::Drafter {
@@ -4719,7 +4895,7 @@ void test_loop_host_and_disk_async_bg_park_and_fast_stop() {
         SEPPIA_TEST_EQ(st.generated_tokens, 2);
     }
     SEPPIA_TEST_EQ(sync_park_calls.load(std::memory_order_acquire), 0);
-    SEPPIA_TEST_EQ(snapshot_calls.load(std::memory_order_acquire), 5);
+    SEPPIA_TEST_EQ(snapshot_calls.load(std::memory_order_acquire), 10);
     SEPPIA_TEST_EQ(store.park_bytes_calls.load(std::memory_order_acquire), 1);
 
     loop.stop();
@@ -4941,6 +5117,9 @@ int main() {
         test_loop_disk_park_slot_state_stands_at_parked_length();
         test_loop_min_checkpoint_gate();
         test_loop_host_ram_demotion_and_no_periodic_thrash();
+        test_loop_idle_slot0_mismatch_parks_saved_checkpoint();
+        test_loop_idle_slot0_equal_mismatch_parks_saved_checkpoint();
+        test_loop_idle_slot0_park_refusal_records_note();
         test_batch_draft_overlap_cancel_safety();
         test_batch_draft_waits_for_slot0_prompt_ingest();
         test_packed_burst_prefill_scheduling();

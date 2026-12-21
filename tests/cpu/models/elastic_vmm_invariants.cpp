@@ -2012,7 +2012,12 @@ void test_issue463_vision_bg_park_and_shrink_protected_id() {
         constexpr int k_init_pages = 128;
         constexpr int k_reserved_pages = 1024;
         constexpr std::size_t k_page_bytes = 64u;
-        InMemTierStore tight_store(256u * k_page_bytes + 512u);
+        test::TempDir tmp("issue463_tight_shrink");
+        tier::Fingerprint fp{};
+        fp.model_hash = 0x46307152ULL;
+        fp.kv_format = kv::Format::fp8;
+        auto disk = tier::disk::open(tmp.path(), std::size_t{1} << 20, fp);
+        HostAndDiskTierStore tight_store(256u * k_page_bytes + 512u, std::move(disk));
         StrictVmmMockRuntime rt(/*max_slots=*/2, k_reserved_pages, k_init_pages,
                                 /*max_moe_slots=*/256, /*checkpoint_slots=*/2,
                                 models::BranchMode::checkpointed);

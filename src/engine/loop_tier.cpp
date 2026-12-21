@@ -182,7 +182,6 @@ bool Loop::park_idle_slot0_to_tier() {
     if (aligned_tokens < min_park) return false;
 
     const bool parks_slot_state = batch_spec_.branch_mode == models::BranchMode::checkpointed;
-    if (parks_slot_state && aligned_tokens != kv_tokens) return false;
 
     const std::vector<int32_t> slot_pids = kv_pool_.slot_pages(0);
     auto park_prefix = [&](int prefix_tokens) -> bool {
@@ -199,10 +198,17 @@ bool Loop::park_idle_slot0_to_tier() {
             if (img.start_token + img.token_count > prefix_tokens) return false;
             entry.image_digests.push_back(img);
         }
-        const std::optional<models::SlotRef> state_slot =
-            parks_slot_state
-                ? std::optional<models::SlotRef>(models::SlotRef{0, models::SlotKind::active})
-                : std::nullopt;
+        std::optional<models::SlotRef> state_slot;
+        if (parks_slot_state) {
+            if (prefix_tokens == kv_tokens) {
+                state_slot = models::SlotRef{0, models::SlotKind::active};
+            } else {
+                const int32_t checkpoint_slot =
+                    kv_pool_.find_checkpoint_slot(entry.tokens, entry.image_digests, entry.tenant_ns);
+                if (checkpoint_slot < 0) return false;
+                state_slot = models::SlotRef{checkpoint_slot, models::SlotKind::checkpoint};
+            }
+        }
         const std::span<const int32_t> park_pids(slot_pids.data(),
                                                  static_cast<std::size_t>(need_pages));
         return park_snapshot_to_tier(std::move(entry), park_pids, state_slot, false);
@@ -219,7 +225,16 @@ bool Loop::park_idle_slot0_to_tier() {
             return ok_prompt;
         }
     }
-    return park_prefix(aligned_tokens);
+    if (aligned_tokens == kv_tokens) return park_prefix(aligned_tokens);
+    if (!parks_slot_state) return park_prefix(aligned_tokens);
+    const int saved_split = idle_slot0_.saved_split;
+    if (saved_split >= min_park && saved_split <= aligned_tokens && (saved_split % align) == 0 &&
+        park_prefix(saved_split)) {
+        return true;
+    }
+    perf::state().note("idle_slot0_park_refused",
+                       "checkpointed idle slot0 completion has no saved state at a parkable aligned depth");
+    return false;
 }
 
 bool Loop::park_cached_branches_above(int page_limit, uint64_t protected_id) {

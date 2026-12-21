@@ -1594,6 +1594,7 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
         idle_slot0_.tenant_ns =
             tier::effective_tenant_ns(cfg_.cache_isolation, ar->req->tenant_ns);
         idle_slot0_.prompt_tokens = static_cast<int>(ar->req->prompt_ids.size());
+        idle_slot0_.saved_split = ar->highest_saved_split;
         idle_slot0_.tokens.assign(ar->all_tokens.begin(), ar->all_tokens.begin() + kv_tokens);
         idle_slot0_.image_digests = ar->req->image_digests;
         idle_slot0_.drafter_synced =

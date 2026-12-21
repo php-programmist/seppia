@@ -212,6 +212,7 @@ class Loop {
         bool active = false;
         uint64_t tenant_ns = 0;
         int prompt_tokens = 0;
+        int saved_split = 0;
         std::vector<int32_t> tokens;
         std::vector<tier::ImageDigest> image_digests;
         bool drafter_synced = false;
