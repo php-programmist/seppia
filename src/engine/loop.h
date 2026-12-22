@@ -251,7 +251,7 @@ class Loop {
     void invalidate_pending_batch_draft_slot(int32_t slot_id) noexcept;
     GrammarAsyncWorker& ensure_grammar_worker();
     void release_idle_slot0() noexcept;
-    bool park_idle_slot0_to_tier();
+    bool park_idle_slot0_to_tier(uint64_t protected_id = 0);
     bool park_cached_branches_above(int page_limit, uint64_t protected_id = 0);
     bool try_admit_idle_slot0(const std::shared_ptr<Request>& req,
                               std::vector<int32_t>& full_tokens);

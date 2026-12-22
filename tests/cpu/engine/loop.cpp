@@ -1684,6 +1684,98 @@ void test_loop_idle_slot0_park_refusal_records_note() {
     run_case(0);
 }
 
+void test_loop_idle_slot0_parked_prefix_survives_sibling_supersede() {
+    const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                 .page_tokens = 16,
+                                 .min_prefix_align_tokens = 16,
+                                 .max_slots = 4,
+                                 .recommended_max_slots = 4,
+                                 .max_kv_pages = 1024,
+                                 .mapped_kv_pages = 1024,
+                                 .checkpoint_slots = 1};
+    FakeBatchRuntime runtime(spec, 16384);
+    runtime.init_batch_pool({4, 1024, 1024, 1, 0});
+    FakeHostRamStore store;
+    int park_calls = 0;
+    int restore_calls = 0;
+    std::vector<std::size_t> park_entry_tokens;
+    std::vector<std::optional<models::SlotRef>> park_state_slots;
+
+    engine::LoopHostOps ops{};
+    ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
+                         std::optional<models::SlotRef> state_slot, uint64_t prot, uint64_t& out_id) {
+        ++park_calls;
+        park_entry_tokens.push_back(entry.tokens.size());
+        park_state_slots.push_back(state_slot);
+        std::vector<std::byte> blob(pids.size() * 16u, std::byte{0x3C});
+        const auto id = store.park_bytes(entry, blob, prot);
+        if (!id.has_value()) return false;
+        out_id = *id;
+        return true;
+    };
+    ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
+                            std::optional<models::SlotRef>) {
+        ++restore_calls;
+        std::vector<std::byte> blob(pids.size() * 16u);
+        return store.restore_bytes(id, blob);
+    };
+
+    const engine::LoopConfig cfg{.prefill_chunk_tokens = 2048, .min_park_tokens = 256};
+    engine::Loop loop(runtime, nullptr, &store, cfg, std::move(ops));
+    const auto sink = [](std::span<const int32_t>) { return true; };
+
+    std::vector<int32_t> conv_a(1024);
+    for (int i = 0; i < 1024; ++i) conv_a[static_cast<std::size_t>(i)] = 1000 + i;
+    std::vector<int32_t> out_a;
+    (void)loop.generate(
+        Prompt{.ids = conv_a}, 101, Sampling{}, {},
+        [&](std::span<const int32_t> toks) {
+            out_a.insert(out_a.end(), toks.begin(), toks.end());
+            return true;
+        });
+    SEPPIA_TEST_EQ(park_calls, 0);
+
+    std::vector<int32_t> conv_b = conv_a;
+    conv_b.insert(conv_b.end(), out_a.begin(), out_a.begin() + 98);
+    for (int i = 0; i < 32; ++i) conv_b.push_back(30000 + i);
+    std::vector<int32_t> out_b;
+    const GenerateStats stats_b = loop.generate(
+        Prompt{.ids = conv_b}, 4, Sampling{}, {},
+        [&](std::span<const int32_t> toks) {
+            out_b.insert(out_b.end(), toks.begin(), toks.end());
+            return true;
+        });
+    SEPPIA_TEST_EQ(stats_b.reused_tokens, 1008);
+    SEPPIA_TEST_EQ(park_calls, 1);
+    SEPPIA_TEST_EQ(park_entry_tokens[0], 1008u);
+    SEPPIA_TEST_CHECK(park_state_slots[0].has_value());
+    SEPPIA_TEST_CHECK(park_state_slots[0]->kind == models::SlotKind::checkpoint);
+
+    std::vector<int32_t> conv_c = conv_b;
+    conv_c.insert(conv_c.end(), out_b.begin(), out_b.end() - 2);
+    for (int i = 0; i < 48; ++i) conv_c.push_back(40000 + i);
+    std::vector<int32_t> out_c;
+    const GenerateStats stats_c = loop.generate(
+        Prompt{.ids = conv_c}, 4, Sampling{}, {},
+        [&](std::span<const int32_t> toks) {
+            out_c.insert(out_c.end(), toks.begin(), toks.end());
+            return true;
+        });
+    SEPPIA_TEST_EQ(stats_c.reused_tokens, 1152);
+    SEPPIA_TEST_EQ(park_calls, 2);
+    SEPPIA_TEST_EQ(park_entry_tokens[1], 1152u);
+    SEPPIA_TEST_CHECK(park_state_slots[1].has_value());
+    SEPPIA_TEST_CHECK(park_state_slots[1]->kind == models::SlotKind::checkpoint);
+
+    std::vector<int32_t> conv_a2 = conv_b;
+    conv_a2.insert(conv_a2.end(), out_b.begin(), out_b.end());
+    for (int i = 0; i < 32; ++i) conv_a2.push_back(50000 + i);
+    const GenerateStats stats_a2 = loop.generate(Prompt{.ids = conv_a2}, 4, Sampling{}, {}, sink);
+
+    SEPPIA_TEST_EQ(stats_a2.reuse, ReuseMode::parked);
+    SEPPIA_TEST_EQ(stats_a2.reused_tokens, 1152);
+}
+
 class OverlapTestDrafter final : public draft::Drafter {
   public:
     explicit OverlapTestDrafter(int max_neural_slots, int max_suffix_slots, int max_tokens = 7)
@@ -3395,6 +3487,85 @@ void test_loop_l123_host_spill_disk_restore_and_restart() {
         SEPPIA_TEST_EQ(store.stats().host->slots_used, 0);
         SEPPIA_TEST_EQ(store.stats().disk->slots_used, 0);
     }
+}
+
+void test_loop_idle_slot0_admission_park_preserves_needed_tier_entry() {
+    const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                 .page_tokens = 16,
+                                 .min_prefix_align_tokens = 16,
+                                 .max_slots = 4,
+                                 .recommended_max_slots = 4,
+                                 .max_kv_pages = 1024,
+                                 .mapped_kv_pages = 1024,
+                                 .checkpoint_slots = 1};
+    SlabAndDiskStore store(32768, nullptr);
+    FakeBatchRuntime runtime(spec, 16384);
+    runtime.init_batch_pool({4, 1024, 1024, 1, 0});
+    std::vector<std::size_t> park_entry_tokens;
+
+    engine::LoopHostOps ops{};
+    ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
+                         std::optional<models::SlotRef>, uint64_t prot, uint64_t& out_id) {
+        park_entry_tokens.push_back(entry.tokens.size());
+        std::vector<std::byte> blob(pids.size() * 64u, std::byte{0x41});
+        const auto id = store.park_bytes(entry, blob, prot);
+        if (!id.has_value()) return false;
+        out_id = *id;
+        return true;
+    };
+    ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
+                            std::optional<models::SlotRef>) {
+        std::vector<std::byte> blob(pids.size() * 64u);
+        return store.restore_bytes(id, blob);
+    };
+
+    const engine::LoopConfig cfg{.prefill_chunk_tokens = 2048, .min_park_tokens = 256};
+    engine::Loop loop(runtime, nullptr, &store, cfg, std::move(ops));
+    const auto sink = [](std::span<const int32_t>) { return true; };
+
+    std::vector<int32_t> conv_a(1024);
+    for (int i = 0; i < 1024; ++i) conv_a[static_cast<std::size_t>(i)] = 1000 + i;
+    std::vector<int32_t> out_a;
+    (void)loop.generate(
+        Prompt{.ids = conv_a}, 101, Sampling{}, {},
+        [&](std::span<const int32_t> toks) {
+            out_a.insert(out_a.end(), toks.begin(), toks.end());
+            return true;
+        });
+
+    std::vector<int32_t> conv_b = conv_a;
+    conv_b.insert(conv_b.end(), out_a.begin(), out_a.begin() + 98);
+    for (int i = 0; i < 32; ++i) conv_b.push_back(30000 + i);
+    std::vector<int32_t> out_b;
+    const GenerateStats stats_b = loop.generate(
+        Prompt{.ids = conv_b}, 4, Sampling{}, {},
+        [&](std::span<const int32_t> toks) {
+            out_b.insert(out_b.end(), toks.begin(), toks.end());
+            return true;
+        });
+    SEPPIA_TEST_EQ(stats_b.reused_tokens, 1008);
+    SEPPIA_TEST_EQ(park_entry_tokens.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(park_entry_tokens[0], 1008u);
+
+    std::vector<int32_t> conv_c = conv_b;
+    conv_c.insert(conv_c.end(), out_b.begin(), out_b.begin() + 2);
+    for (int i = 0; i < 48; ++i) conv_c.push_back(40000 + i);
+    const GenerateStats stats_c =
+        loop.generate(Prompt{.ids = conv_c}, 4, Sampling{}, {}, sink);
+    SEPPIA_TEST_EQ(stats_c.reused_tokens, 1152);
+    SEPPIA_TEST_EQ(park_entry_tokens.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(park_entry_tokens[1], 1152u);
+
+    std::vector<int32_t> conv_a2 = conv_b;
+    conv_a2.insert(conv_a2.end(), out_b.begin(), out_b.end());
+    for (int i = 0; i < 32; ++i) conv_a2.push_back(50000 + i);
+    const GenerateStats stats_a2 = loop.generate(Prompt{.ids = conv_a2}, 4, Sampling{}, {}, sink);
+
+    SEPPIA_TEST_EQ(park_entry_tokens.size(), std::size_t{3});
+    SEPPIA_TEST_EQ(park_entry_tokens[2], 1200u);
+    SEPPIA_TEST_EQ(stats_a2.reuse, ReuseMode::parked);
+    SEPPIA_TEST_EQ(stats_a2.reused_tokens, 1152);
+    SEPPIA_TEST_EQ(store.stats().host->slots_used, 2);
 }
 
 void test_loop_l123_concurrent_tsan() {
@@ -5120,6 +5291,8 @@ int main() {
         test_loop_idle_slot0_mismatch_parks_saved_checkpoint();
         test_loop_idle_slot0_equal_mismatch_parks_saved_checkpoint();
         test_loop_idle_slot0_park_refusal_records_note();
+        test_loop_idle_slot0_parked_prefix_survives_sibling_supersede();
+        test_loop_idle_slot0_admission_park_preserves_needed_tier_entry();
         test_batch_draft_overlap_cancel_safety();
         test_batch_draft_waits_for_slot0_prompt_ingest();
         test_packed_burst_prefill_scheduling();

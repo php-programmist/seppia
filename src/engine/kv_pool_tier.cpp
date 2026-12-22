@@ -107,6 +107,19 @@ uint64_t KvPool::find_tier_entry_id(std::span<const int32_t> prefix_tokens,
     return (matched_pages == need_pages) ? store_id : 0;
 }
 
+std::pair<int32_t, uint64_t> KvPool::deepest_tier_entry_id(std::span<const int32_t> prompt_tokens,
+                                                            std::span<const tier::ImageDigest> images,
+                                                            uint64_t tenant_ns) const noexcept {
+    std::lock_guard lock(mu_);
+    if (cfg_.isolation == tier::CacheIsolation::off) return {0, 0};
+    const int32_t pages =
+        static_cast<int32_t>(prompt_tokens.size()) / cfg_.page_tokens;
+    if (pages <= 0) return {0, 0};
+    return match_tier_prefix_locked(
+        prompt_tokens.subspan(0, static_cast<std::size_t>(pages) * cfg_.page_tokens), images,
+        effective_tenant(tenant_ns), pages);
+}
+
 int32_t KvPool::find_checkpoint_slot(std::span<const int32_t> prefix_tokens,
                                      std::span<const tier::ImageDigest> images,
                                      uint64_t tenant_ns) const noexcept {

@@ -147,7 +147,16 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
     }
     if (!matches) {
         if (store_ != nullptr) {
-            (void)park_idle_slot0_to_tier();
+            const auto [best_pages, best_tier_id] = kv_pool_.deepest_tier_entry_id(
+                full_tokens, req->image_digests, req->tenant_ns);
+            const int best_tokens = best_pages * kv_pool_.config().page_tokens;
+            uint64_t protected_id = 0;
+            if (best_tier_id != 0 && static_cast<std::size_t>(best_tokens) <= cached_tokens &&
+                std::equal(idle_slot0_.tokens.begin(),
+                           idle_slot0_.tokens.begin() + best_tokens, full_tokens.begin())) {
+                protected_id = best_tier_id;
+            }
+            (void)park_idle_slot0_to_tier(protected_id);
         }
         release_idle_slot0();
         return false;

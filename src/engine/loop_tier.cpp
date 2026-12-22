@@ -169,7 +169,7 @@ bool Loop::park_active_to_tier(const ActiveReq& ar, bool warmed_prefix) {
     return ok;
 }
 
-bool Loop::park_idle_slot0_to_tier() {
+bool Loop::park_idle_slot0_to_tier(uint64_t protected_id) {
     if (!idle_slot0_.active || store_ == nullptr ||
         cfg_.cache_isolation == tier::CacheIsolation::off) {
         return false;
@@ -205,13 +205,24 @@ bool Loop::park_idle_slot0_to_tier() {
             } else {
                 const int32_t checkpoint_slot =
                     kv_pool_.find_checkpoint_slot(entry.tokens, entry.image_digests, entry.tenant_ns);
-                if (checkpoint_slot < 0) return false;
+                if (checkpoint_slot < 0) {
+                    perf::state().note("idle_slot0_park_no_checkpoint",
+                                       "no live checkpoint at the requested prefix depth");
+                    return false;
+                }
                 state_slot = models::SlotRef{checkpoint_slot, models::SlotKind::checkpoint};
             }
         }
         const std::span<const int32_t> park_pids(slot_pids.data(),
                                                  static_cast<std::size_t>(need_pages));
-        return park_snapshot_to_tier(std::move(entry), park_pids, state_slot, false);
+        if (!park_snapshot_to_tier(std::move(entry), park_pids, state_slot, false,
+                                   protected_id)) {
+            perf::state().note("idle_slot0_park_store_failed",
+                               "park_pages/store rejected the idle slot0 snapshot");
+            return false;
+        }
+        perf::state().note("idle_slot0_parked", "idle slot0 prefix snapshot committed to tier");
+        return true;
     };
 
     if (!parks_slot_state) {
@@ -225,8 +236,12 @@ bool Loop::park_idle_slot0_to_tier() {
             return ok_prompt;
         }
     }
-    if (aligned_tokens == kv_tokens) return park_prefix(aligned_tokens);
-    if (!parks_slot_state) return park_prefix(aligned_tokens);
+    if (aligned_tokens == kv_tokens) {
+        if (park_prefix(aligned_tokens)) return true;
+        if (!parks_slot_state) return false;
+    } else if (!parks_slot_state) {
+        return park_prefix(aligned_tokens);
+    }
     const int saved_split = idle_slot0_.saved_split;
     if (saved_split >= min_park && saved_split <= aligned_tokens && (saved_split % align) == 0 &&
         park_prefix(saved_split)) {
